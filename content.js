@@ -6,7 +6,10 @@
   const SITE = /(^|\.)lichess\.org$/i.test(location.hostname) ? "lichess" : "chesscom";
   const SITE_LABEL = SITE === "lichess" ? "Lichess" : "Chess.com";
   const PANEL_POSITION_VERSION = 2;
-  const STORE = "crbDataV1";
+  const STORE = "crbDataV2";
+  // Where versions before 3.4 kept repertoires. It is left as it was at the
+  // conversion: a backup, and what an older version reads after a rollback.
+  const OLD_STORE = "crbDataV1";
   const UI = "crbUiV1";
   const STUDY_STORE = "crbStudyV1";
   const OFFICIAL_REPERTOIRES_STORE = "crbOfficialRepertoiresV1";
@@ -72,6 +75,14 @@
   let observedStateToken = "";
   let livePracticeSession = 0;
   let persistedData = null;
+  let writingData = null;
+  // True while repertoires are still kept only in the old format.
+  let oldFormat = false;
+  let convertedAt = 0;
+  // Stored repertoires this version cannot read; written back untouched.
+  let unreadable = [];
+  // Frozen copy of a repertoire -> its stored form.
+  const packedForms = new WeakMap();
   let saveQueue = Promise.resolve();
   let waitingSave = null;
   let saveError = "";
@@ -182,6 +193,117 @@
     depthCache = new WeakMap();
   }
 
+  // Stored form of a repertoire. Each position's text is written once and moves
+  // refer to it by number; fields holding their usual value are left out.
+  // Reading it back is lookup only and never depends on the chess rules.
+  //   position: [key, moves, comment]
+  //   move:     [uci, child number (or key, if not stored), san, created, other fields]
+  const usualMoveFields = createdAt => ({ preferred: false, nag: null, comment: "", updatedAt: createdAt });
+
+  function packRepertoire(rep) {
+    // Storage keeps JSON, so check what comes back from that. Anything unusual
+    // enough not to survive exactly is stored in full instead.
+    try {
+      const stored = cloneValue(compactRepertoire(rep));
+      if (sameValue(unpackRepertoire(stored), rep)) return stored;
+    } catch (_) {}
+    return { id: rep.id, full: cloneValue(rep) };
+  }
+
+  function compactRepertoire(rep) {
+    const { positions, ...details } = rep;
+    const keys = Object.keys(positions);
+    const numbers = new Map(keys.map((key, index) => [key, index]));
+    return {
+      ...details,
+      packed: keys.map(key => {
+        const { moves, comment } = positions[key];
+        const list = Object.entries(moves).map(([uci, edge]) => {
+          const { uci: _uci, san, childKey, createdAt, ...rest } = edge;
+          const usual = usualMoveFields(createdAt);
+          const other = {};
+          for (const [name, value] of Object.entries(rest)) {
+            // A preferred move is nearly always marked when it is created.
+            if (name === "preferredAt" && value === createdAt) other.preferredAt = 0;
+            else if (value !== undefined && !(name in usual && value === usual[name])) other[name] = value;
+          }
+          const missing = Object.keys(usual).filter(name => usual[name] !== undefined && edge[name] === undefined);
+          if (missing.length) other.missing = missing;
+          const created = createdAt === undefined ? null : createdAt - (rep.createdAt || 0);
+          const move = [uci, numbers.get(childKey) ?? childKey, san, created];
+          return Object.keys(other).length ? [...move, other] : move;
+        });
+        return comment ? [key, list, comment] : [key, list];
+      })
+    };
+  }
+
+  function unpackRepertoire(stored) {
+    if (stored.full) return cloneValue(stored.full);
+    const { packed, ...details } = stored;
+    if (!details.id || !Array.isArray(packed)) throw new Error("unknown repertoire format");
+    const rep = cloneValue(details);
+    rep.positions = {};
+    for (const [key, list, comment = ""] of packed) {
+      const moves = {};
+      for (const [uci, child, san, created, other] of list) {
+        const childKey = typeof child === "number" ? packed[child][0] : child;
+        const createdAt = created === null ? undefined : (rep.createdAt || 0) + created;
+        const edge = moves[uci] = { uci, san, childKey, createdAt, ...usualMoveFields(createdAt), ...other };
+        if (edge.preferredAt === 0) edge.preferredAt = createdAt;
+        for (const name of edge.missing || []) delete edge[name];
+        delete edge.missing;
+      }
+      rep.positions[key] = { key, moves, comment };
+    }
+    return rep;
+  }
+
+  function packData(source) {
+    return {
+      convertedAt,
+      activeId: source.activeId,
+      deletedRepertoires: source.deletedRepertoires,
+      repertoires: [...source.repertoires.map(rep => {
+        if (!packedForms.has(rep)) packedForms.set(rep, packRepertoire(rep));
+        return packedForms.get(rep);
+      }), ...unreadable]
+    };
+  }
+
+  // Repertoires that storage still holds as this tab last wrote them come back
+  // as the same frozen copies, so only another tab's changes are unpacked.
+  function unpackData(stored) {
+    if (!stored) return null;
+    const known = new Map();
+    for (const source of [persistedData, writingData]) for (const rep of source?.repertoires || []) {
+      if (packedForms.has(rep)) known.set(rep.id, [...(known.get(rep.id) || []), rep]);
+    }
+    const repertoires = [];
+    unreadable = [];
+    for (const form of stored.repertoires || []) {
+      const copy = known.get(form?.id)?.find(rep => sameValue(packedForms.get(rep), form));
+      if (copy) { repertoires.push(copy); continue; }
+      try {
+        const rep = unpackRepertoire(form);
+        packedForms.set(rep, form);
+        repertoires.push(rep);
+      } catch (error) {
+        console.error("[Chess Repertoire Builder] Could not read a stored repertoire:", error);
+        unreadable.push(form);
+      }
+    }
+    return { activeId: stored.activeId || null, deletedRepertoires: stored.deletedRepertoires || {}, repertoires };
+  }
+
+  // Live data is edited in place, so it must never share a frozen copy.
+  function useData(next) {
+    data = next;
+    data.repertoires = data.repertoires.map(rep => packedForms.has(rep) ? cloneValue(rep) : rep);
+    migrateData();
+    dataChanged();
+  }
+
   // Content scripts can be active on Chess.com and Lichess at the same time.
   // Merge repertoire-level edits against the last observed storage snapshot so
   // an edit in one tab does not overwrite an unrelated repertoire in another.
@@ -228,6 +350,7 @@
       activeId: source.activeId || null,
       deletedRepertoires: { ...(source.deletedRepertoires || {}) },
       repertoires: (source.repertoires || []).map(rep => {
+        if (packedForms.has(rep)) return rep;
         const copy = kept.get(rep.id);
         return copy && sameValue(copy, rep) ? copy : cloneValue(rep);
       })
@@ -241,18 +364,31 @@
     dataChanged();
     if (waitingSave) return waitingSave;
     const attempt = saveQueue.then(async () => {
-      let stored;
-      try { stored = (await chrome.storage.local.get(STORE))[STORE]; }
+      let result;
+      try { result = await chrome.storage.local.get(oldFormat ? [STORE, OLD_STORE] : STORE); }
       finally { waitingSave = null; }
-      data = mergeData(persistedData, data, stored);
-      migrateData();
-      dataChanged();
+      if (result[STORE]) oldFormat = false;
+      useData(mergeData(persistedData, data, result[STORE] ? unpackData(result[STORE]) : oldFormat ? result[OLD_STORE] : null));
+      convertedAt = Math.max(result[STORE]?.convertedAt || 0, convertedAt) || Date.now();
       const written = snapshotData(data, persistedData);
-      await chrome.storage.local.set({ [STORE]: data });
+      writingData = written;
+      try {
+        await chrome.storage.local.set({ [STORE]: packData(written) });
+        oldFormat = false;
+      } catch (error) {
+        if (oldFormat) {
+          // No room for both formats: go on in the old one, as before.
+          await chrome.storage.local.set({ [OLD_STORE]: data });
+        } else if (/quota/i.test(error?.message)) {
+          // Current work matters more than the backup, so make room.
+          await chrome.storage.local.remove(OLD_STORE);
+          await chrome.storage.local.set({ [STORE]: packData(written) });
+        } else throw error;
+      } finally { writingData = null; }
       // Only now: after a failed write the old copy must stay the base, or the
       // next save would take storage's older data for a newer edit.
       persistedData = written;
-      if (saveError) { saveError = ""; scheduleRender(); }
+      if (saveError && !unreadable.length) { saveError = ""; scheduleRender(); }
       return true;
     }).catch(error => {
       console.error("[Chess Repertoire Builder] Could not save repertoires:", error);
@@ -469,19 +605,42 @@
     return changed;
   }
 
-  const load = () => new Promise(resolve => chrome.storage.local.get([STORE, UI, STUDY_STORE], result => {
+  const load = async () => {
+    const result = await chrome.storage.local.get([STORE, OLD_STORE, UI, STUDY_STORE]);
+    const old = result[OLD_STORE];
+    const oldChanges = [...(old?.repertoires || []).map(rep => rep.updatedAt), ...Object.values(old?.deletedRepertoires || {})]
+      .map(time => Number(time) || 0);
+    // Never earlier than the backup's own dates, even if the clock was wrong.
+    const conversionTime = Math.max(Date.now(), ...oldChanges);
+    if (result[STUDY_STORE]) studyData = result[STUDY_STORE];
     // The merge base must be what storage holds, not the migrated copy:
     // otherwise save() sees "storage changed, this tab did not" and writes
     // the unmigrated repertoires back over the migration.
-    const stored = result[STORE] ? cloneValue(result[STORE]) : null;
-    if (result[STORE]) data = result[STORE];
-    if (result[STUDY_STORE]) studyData = result[STUDY_STORE];
-    migrationDirty = migrateData();
+    if (result[STORE]) {
+      persistedData = unpackData(result[STORE]);
+      convertedAt = result[STORE].convertedAt || 0;
+      useData({ ...persistedData, deletedRepertoires: { ...persistedData.deletedRepertoires } });
+      // The backup is newer only if an older version was used after a rollback.
+      if (oldChanges.some(time => time > convertedAt)) {
+        useData(mergeData(null, data, old));
+        convertedAt = conversionTime;
+        migrationDirty = true;
+      }
+      if (unreadable.length) saveError = `${unreadable.length} stored repertoire(s) could not be read. They are kept as they are; update the extension to open them.`;
+    } else if (old) {
+      oldFormat = true;
+      convertedAt = conversionTime;
+      migrationDirty = true;
+      persistedData = cloneValue(old);
+      useData(old);
+    } else {
+      migrateData();
+      persistedData = cloneValue(data);
+    }
     const studyMigrated = migrateStudyData();
     if (pruneStudyData() || studyMigrated) saveStudy();
-    persistedData = stored || cloneValue(data);
-    resolve(result[UI] || {});
-  }));
+    return result[UI] || {};
+  };
 
   chrome.storage.onChanged.addListener((changes, area) => {
     if (area !== "local") return;
@@ -494,14 +653,16 @@
       studyData = mergeStudyData(local, studyData);
       if (migrated) saveStudy();
     }
-    if (!changes[STORE]?.newValue) return;
-    const remote = changes[STORE].newValue;
+    const converted = changes[STORE]?.newValue;
+    if (converted) oldFormat = false;
+    const remote = converted ? unpackData(converted) : oldFormat ? changes[OLD_STORE]?.newValue : null;
+    if (!remote) return;
+    if (converted) convertedAt = converted.convertedAt || convertedAt;
     const unchanged = sameValue(remote, data);
-    if (!unchanged) data = mergeData(persistedData, data, remote);
+    const merged = unchanged ? data : mergeData(persistedData, data, remote);
     persistedData = snapshotData(remote, persistedData);
     if (unchanged) return;
-    migrateData();
-    dataChanged();
+    useData(merged);
     scheduleRender();
   });
 
