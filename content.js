@@ -49,14 +49,19 @@
   let renderFrame = null;
   let syncNotice = "";
   let uiState = {};
-  let orderingCache = new Map();
+  // Everything derived from repertoire data is remembered until dataChanged().
+  let dataRevision = 0;
+  let depthCache = new WeakMap();
+  let positionMapCache = null;
+  let chapterListCache = null;
+  // "position|move" -> position it leads to. A rule of chess, so never stale.
+  const transitionCache = new Map();
   let study = freshStudyState();
   let livePractice = freshLivePracticeState();
   let lichessAuth = { checked: false, connected: false, error: "" };
   let openingChapterIndex = { meta: {}, positions: {} };
   let openingChapterLoadError = "";
   let migrationDirty = false;
-  const chapterDiscoveryCache = new Map();
   let lastBoardPointerAt = 0;
   let lastNavigationIntentAt = 0;
   let boardPointerDown = false;
@@ -68,6 +73,10 @@
   let livePracticeSession = 0;
   let persistedData = null;
   let saveQueue = Promise.resolve();
+  let waitingSave = null;
+  let saveError = "";
+  let annotationFrame = null;
+  let stopped = false;
 
   const $ = (selector, root = document) => root.querySelector(selector);
   const $$ = (selector, root = document) => [...root.querySelectorAll(selector)];
@@ -75,9 +84,11 @@
     "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
   })[char]);
   const uid = () => crypto.randomUUID ? crypto.randomUUID() : Date.now().toString(36) + Math.random().toString(36).slice(2);
-  const stateKey = state => C.fen(state).split(/\s+/).slice(0, 4).join(" ");
+  const stateKey = C.key;
+  const turnOfKey = key => key.split(" ")[1];
+  const stateFromKey = key => C.parseFen(`${key} 0 1`);
   const repertoireTurn = rep => rep.color === "white" ? "w" : "b";
-  const repertoireRootState = rep => C.parseFen(`${rep.rootKey} 0 1`);
+  const repertoireRootState = rep => stateFromKey(rep.rootKey);
 
   function freshStudyState() {
     return {
@@ -155,7 +166,21 @@
   }
 
   const cloneValue = value => JSON.parse(JSON.stringify(value));
-  const sameValue = (left, right) => JSON.stringify(left) === JSON.stringify(right);
+  // Chrome hands stored objects back with their keys in a different order, so
+  // compare contents rather than text. A missing key equals an undefined one.
+  function sameValue(left, right) {
+    if (left === right) return true;
+    if (!left || !right || typeof left !== "object" || typeof right !== "object") return false;
+    if (Array.isArray(left) !== Array.isArray(right)) return false;
+    for (const key in left) if (!sameValue(left[key], right[key])) return false;
+    for (const key in right) if (right[key] !== undefined && left[key] === undefined) return false;
+    return true;
+  }
+
+  function dataChanged() {
+    dataRevision++;
+    depthCache = new WeakMap();
+  }
 
   // Content scripts can be active on Chess.com and Lichess at the same time.
   // Merge repertoire-level edits against the last observed storage snapshot so
@@ -183,8 +208,8 @@
       const remoteChanged = !sameValue(remoteRep, oldRep);
       if (!localRep) { if (remoteRep && remoteChanged) repertoires.push(remoteRep); continue; }
       if (!remoteRep) { if (localRep && localChanged) repertoires.push(localRep); continue; }
-      if (!localChanged) repertoires.push(remoteRep);
-      else if (!remoteChanged) repertoires.push(localRep);
+      if (!remoteChanged) repertoires.push(localRep);
+      else if (!localChanged) repertoires.push(remoteRep);
       else repertoires.push(Number(localRep.updatedAt || 0) >= Number(remoteRep.updatedAt || 0) ? localRep : remoteRep);
     }
     const activeId = repertoires.some(rep => rep.id === localData.activeId)
@@ -195,22 +220,58 @@
     return { repertoires, activeId, deletedRepertoires: tombstones };
   }
 
+  // A frozen copy to compare later edits with. Unchanged repertoires keep
+  // their previous copy.
+  function snapshotData(source, previous) {
+    const kept = new Map((previous?.repertoires || []).map(rep => [rep.id, rep]));
+    return {
+      activeId: source.activeId || null,
+      deletedRepertoires: { ...(source.deletedRepertoires || {}) },
+      repertoires: (source.repertoires || []).map(rep => {
+        const copy = kept.get(rep.id);
+        return copy && sameValue(copy, rep) ? copy : cloneValue(rep);
+      })
+    };
+  }
+
+  // Resolves to whether the data was stored. The merge always uses the live
+  // data, never a copy from when the save was requested, so an edit made while
+  // storage is busy is not undone. Requests that are still waiting share one write.
   const save = () => {
-    const local = cloneValue(data);
-    const base = cloneValue(persistedData || data);
-    saveQueue = saveQueue.then(async () => {
-      const stored = await chrome.storage.local.get(STORE);
-      data = mergeData(base, local, stored[STORE]);
+    dataChanged();
+    if (waitingSave) return waitingSave;
+    const attempt = saveQueue.then(async () => {
+      let stored;
+      try { stored = (await chrome.storage.local.get(STORE))[STORE]; }
+      finally { waitingSave = null; }
+      data = mergeData(persistedData, data, stored);
       migrateData();
-      persistedData = cloneValue(data);
+      dataChanged();
+      const written = snapshotData(data, persistedData);
       await chrome.storage.local.set({ [STORE]: data });
-    }).catch(error => console.error("[Chess Repertoire Builder] Could not save repertoires:", error));
-    return saveQueue;
+      // Only now: after a failed write the old copy must stay the base, or the
+      // next save would take storage's older data for a newer edit.
+      persistedData = written;
+      if (saveError) { saveError = ""; scheduleRender(); }
+      return true;
+    }).catch(error => {
+      console.error("[Chess Repertoire Builder] Could not save repertoires:", error);
+      saveError = `Your latest changes are not saved: ${error?.message || error}. Export your repertoire to keep a copy.`;
+      scheduleRender();
+      return false;
+    });
+    waitingSave = attempt;
+    saveQueue = attempt;
+    return attempt;
   };
-  const saveUi = () => chrome.storage.local.set({ [UI]: uiState });
-  const saveStudy = () => chrome.storage.local.set({ [STUDY_STORE]: studyData });
+  const store = async values => {
+    try { await chrome.storage.local.set(values); }
+    catch (error) { console.error("[Chess Repertoire Builder] Could not save settings:", error); }
+  };
+  const saveUi = () => store({ [UI]: uiState });
+  const saveStudy = () => store({ [STUDY_STORE]: studyData });
   const scheduleRender = () => {
-    if (renderFrame !== null) return;
+    if (renderFrame !== null || stopped) return;
     renderFrame = requestAnimationFrame(() => {
       renderFrame = null;
       render();
@@ -220,7 +281,8 @@
   // Keys written before schema 5 always named the en-passant square after a
   // double push. Re-derive them through the current FEN writer.
   function canonicalKey(key) {
-    try { return stateKey(C.parseFen(`${key} 0 1`)); }
+    if (key.endsWith(" -")) return key;
+    try { return stateKey(stateFromKey(key)); }
     catch (_) { return key; }
   }
 
@@ -278,6 +340,43 @@
     }
     studyData.keyVersion = 2;
     return true;
+  }
+
+  // Earlier versions stored an empty record for every opponent move they looked at.
+  function pruneStudyData() {
+    let pruned = false;
+    for (const progress of Object.values(studyData.repertoires)) {
+      for (const [id, stat] of Object.entries(progress?.opponentEdges || {})) {
+        if (Number(stat?.seen) > 0) continue;
+        delete progress.opponentEdges[id];
+        pruned = true;
+      }
+    }
+    return pruned;
+  }
+
+  // Study counters only grow, so of two records for one position the one with
+  // more activity is the newer.
+  function mergeStudyData(local, remote) {
+    const activity = stat => ["attempts", "reveals", "reviewPresentations", "linePresentations", "seen"]
+      .reduce((sum, name) => sum + (Number(stat?.[name]) || 0), 0);
+    const newest = (here = {}, there = {}) => {
+      const merged = { ...there };
+      for (const [id, stat] of Object.entries(here)) if (!merged[id] || activity(stat) >= activity(merged[id])) merged[id] = stat;
+      return merged;
+    };
+    const repertoires = {};
+    for (const id of new Set([...Object.keys(remote.repertoires || {}), ...Object.keys(local.repertoires || {})])) {
+      if (data.deletedRepertoires?.[id]) continue;
+      const here = local.repertoires?.[id], there = remote.repertoires?.[id];
+      repertoires[id] = {
+        ...there,
+        ...here,
+        positions: newest(here?.positions, there?.positions),
+        opponentEdges: newest(here?.opponentEdges, there?.opponentEdges)
+      };
+    }
+    return { ...remote, ...local, repertoires };
   }
 
   function migrateData() {
@@ -378,28 +477,31 @@
     if (result[STORE]) data = result[STORE];
     if (result[STUDY_STORE]) studyData = result[STUDY_STORE];
     migrationDirty = migrateData();
-    if (migrateStudyData()) saveStudy();
+    const studyMigrated = migrateStudyData();
+    if (pruneStudyData() || studyMigrated) saveStudy();
     persistedData = stored || cloneValue(data);
     resolve(result[UI] || {});
   }));
 
   chrome.storage.onChanged.addListener((changes, area) => {
     if (area !== "local") return;
-    // Study progress is written whole after every graded move, so adopt
+    // Study progress is written whole after every graded move, so fold in
     // another tab's write instead of overwriting it with a stale copy later.
     if (changes[STUDY_STORE]?.newValue && !sameValue(changes[STUDY_STORE].newValue, studyData)) {
+      const local = studyData;
       studyData = changes[STUDY_STORE].newValue;
-      if (migrateStudyData()) saveStudy();
+      const migrated = migrateStudyData();
+      studyData = mergeStudyData(local, studyData);
+      if (migrated) saveStudy();
     }
     if (!changes[STORE]?.newValue) return;
     const remote = changes[STORE].newValue;
-    if (sameValue(remote, data)) {
-      persistedData = cloneValue(remote);
-      return;
-    }
-    data = mergeData(persistedData || data, data, remote);
-    persistedData = cloneValue(remote);
+    const unchanged = sameValue(remote, data);
+    if (!unchanged) data = mergeData(persistedData, data, remote);
+    persistedData = snapshotData(remote, persistedData);
+    if (unchanged) return;
     migrateData();
+    dataChanged();
     scheduleRender();
   });
 
@@ -533,8 +635,9 @@
 
   function renderBoardAnnotations(rep, state, lastEdge = null) {
     clearBoardAnnotations();
+    if (stopped || !rep || !state || !lastEdge?.uci || !nagSymbol(lastEdge.nag)) return;
     const board = findBoard();
-    if (!board || !rep || !state) return;
+    if (!board) return;
     const rect = board.getBoundingClientRect();
     if (!rect.width || !rect.height) return;
     const flipped = boardIsFlipped(board);
@@ -574,6 +677,14 @@
     }
 
     document.body.append(svg);
+  }
+
+  function scheduleBoardAnnotations() {
+    if (annotationFrame !== null || stopped) return;
+    annotationFrame = requestAnimationFrame(() => {
+      annotationFrame = null;
+      renderBoardAnnotations(active(), currentState(), edgeAtCurrent());
+    });
   }
 
   function placementFromPieces(pieces) {
@@ -766,10 +877,19 @@
   function addCurrent(preferred = false) {
     const rep = active();
     if (!rep || !lastTransition || cursor < 1) return;
+    // The board may have been opened at a position of its own. Moves are only
+    // stored from where the line is part of the repertoire; anything earlier
+    // would be saved but unreachable, and lost at the next clean-up.
+    const reachable = repertoirePositionMap(rep);
+    const first = history.findIndex(entry => reachable.has(stateKey(entry.state)));
+    if (first < 0 || first >= cursor) {
+      alert("This line does not start from a position in the selected repertoire, so it cannot be added. Play it from the repertoire's starting position.");
+      return;
+    }
     const now = Date.now();
     let currentEdge = null;
     let currentPosNode = null;
-    for (let index = 1; index <= cursor; index++) {
+    for (let index = first + 1; index <= cursor; index++) {
       const parent = history[index - 1];
       const child = history[index];
       const move = child.move;
@@ -839,13 +959,8 @@
   }
 
   function garbageCollect(rep) {
-    const seen = new Set();
-    const walk = key => {
-      if (seen.has(key)) return;
-      seen.add(key);
-      for (const edge of Object.values(rep.positions[key]?.moves || {})) walk(edge.childKey);
-    };
-    walk(rep.rootKey);
+    const seen = new Set([rep.rootKey]);
+    for (const key of seen) for (const edge of Object.values(rep.positions[key]?.moves || {})) seen.add(edge.childKey);
     for (const key of Object.keys(rep.positions)) if (!seen.has(key)) delete rep.positions[key];
     rep.chapters = (rep.chapters || []).filter(chapter => seen.has(chapter.rootKey));
   }
@@ -859,13 +974,6 @@
     return (hash >>> 0).toString(36);
   }
 
-  function chapterNameParts(name) {
-    return String(name || "Chapter")
-      .split(/\s*:\s*|\s*,\s*/)
-      .map(part => part.trim())
-      .filter(Boolean);
-  }
-
   function chapterTaxonomyName(chapter) {
     return String(chapter?.originalName || chapter?.name || "Chapter").trim();
   }
@@ -877,11 +985,6 @@
     return /^[\s:,-]/.test(childName.slice(parentName.length));
   }
 
-  function chapterRouteContainsAncestor(child, possibleParent) {
-    if (!child?.route || !possibleParent?.route || possibleParent.route.depth >= child.route.depth) return false;
-    return child.route.path.some(step => step.parentKey === possibleParent.rootKey);
-  }
-
   function relativeChapterLabel(parent, child) {
     const parentName = String(parent?.name || "").trim();
     const childName = String(child?.name || "Chapter").trim();
@@ -891,8 +994,10 @@
   }
 
   function organizeChapterHierarchy(chapters) {
+    const byId = new Map(chapters.map(chapter => [chapter.id, chapter]));
     for (const child of chapters) {
-      const ancestors = chapters.filter(candidate => candidate.id !== child.id && chapterRouteContainsAncestor(child, candidate));
+      const passed = new Set(child.route.path.map(step => step.parentKey));
+      const ancestors = chapters.filter(candidate => candidate.id !== child.id && candidate.route.depth < child.route.depth && passed.has(candidate.rootKey));
       const semanticAncestors = ancestors.filter(candidate => chapterNameIsParent(candidate, child));
       const pool = semanticAncestors.length ? semanticAncestors : ancestors;
       const parent = pool.sort((a, b) =>
@@ -905,14 +1010,14 @@
 
     const byParent = new Map();
     for (const chapter of chapters) {
-      const parentId = chapters.some(item => item.id === chapter.parentId) ? chapter.parentId : null;
+      const parentId = byId.has(chapter.parentId) ? chapter.parentId : null;
       chapter.parentId = parentId;
       const bucket = byParent.get(parentId) || [];
       bucket.push(chapter);
       byParent.set(parentId, bucket);
     }
     const sortSiblings = values => values.sort((a, b) =>
-      relativeChapterLabel(chapters.find(item => item.id === a.parentId), a).localeCompare(relativeChapterLabel(chapters.find(item => item.id === b.parentId), b)) ||
+      relativeChapterLabel(byId.get(a.parentId), a).localeCompare(relativeChapterLabel(byId.get(b.parentId), b)) ||
       a.route.depth - b.route.depth ||
       a.type.localeCompare(b.type) ||
       a.id.localeCompare(b.id)
@@ -921,7 +1026,7 @@
 
     const flattened = [];
     const visit = (chapter, depth) => {
-      const parent = chapter.parentId ? chapters.find(item => item.id === chapter.parentId) : null;
+      const parent = byId.get(chapter.parentId) || null;
       chapter.treeDepth = depth;
       chapter.displayLabel = parent ? relativeChapterLabel(parent, chapter) : chapter.name;
       flattened.push(chapter);
@@ -931,43 +1036,72 @@
     return flattened;
   }
 
+  // Key of the position a move leads to, or null when the move is not legal.
+  function childKeyAfter(key, uci, stateAtKey = () => stateFromKey(key)) {
+    const id = `${key}|${uci}`;
+    let childKey = transitionCache.get(id);
+    if (childKey === undefined) {
+      const next = applyUci(stateAtKey(), uci);
+      childKey = next ? stateKey(next) : null;
+      if (transitionCache.size > 200000) transitionCache.clear();
+      transitionCache.set(id, childKey);
+    }
+    return childKey;
+  }
+
+  // How a stored position is first reached. The board state and move list are
+  // worked out only when asked for; most positions never need them.
+  class PositionRoute {
+    #parent; #uci; #san; #state; #path;
+    constructor(key, parent, edge, state = null) {
+      this.key = key;
+      this.depth = parent ? parent.depth + 1 : 0;
+      this.#parent = parent;
+      this.#uci = edge?.uci;
+      this.#san = edge?.san;
+      this.#state = state;
+    }
+    get state() {
+      return this.#state ||= applyUci(this.#parent.state, this.#uci);
+    }
+    get path() {
+      return this.#path ||= this.#parent
+        ? [...this.#parent.path, { parentKey: this.#parent.key, childKey: this.key, uci: this.#uci, san: this.#san }]
+        : [];
+    }
+  }
+
   function repertoirePositionMap(rep) {
-    const positionCount = Object.keys(rep.positions || {}).length;
-    let edgeCount = 0;
-    for (const position of Object.values(rep.positions || {})) edgeCount += Object.keys(position.moves || {}).length;
-    const cacheKey = `${rep.id}|${rep.updatedAt || 0}|${positionCount}|${edgeCount}`;
-    const cached = chapterDiscoveryCache.get(cacheKey);
-    if (cached) return cached;
-    const found = new Map([[rep.rootKey, { key: rep.rootKey, state: repertoireRootState(rep), path: [], depth: 0 }]]);
-    const queue = [rep.rootKey];
-    while (queue.length) {
-      const key = queue.shift();
-      const entry = found.get(key);
-      const edges = Object.values(rep.positions[key]?.moves || {}).slice().sort((a, b) => {
+    if (positionMapCache?.rep === rep && positionMapCache.revision === dataRevision) return positionMapCache.found;
+    const found = new Map([[rep.rootKey, new PositionRoute(rep.rootKey, null, null, repertoireRootState(rep))]]);
+    // A Map visits entries added during the loop, in order: breadth first.
+    for (const [key, entry] of found) {
+      const edges = Object.values(rep.positions[key]?.moves || {}).sort((a, b) => {
         const preferred = (b.preferred ? 1 : 0) - (a.preferred ? 1 : 0);
         return preferred || (a.createdAt || 0) - (b.createdAt || 0) || String(a.san).localeCompare(String(b.san));
       });
       for (const edge of edges) {
-        const next = applyUci(entry.state, edge.uci);
-        if (!next) continue;
-        const childKey = stateKey(next);
-        if (childKey !== edge.childKey || found.has(childKey)) continue;
-        found.set(childKey, {
-          key: childKey,
-          state: next,
-          path: [...entry.path, { parentKey: key, childKey, uci: edge.uci, san: edge.san }],
-          depth: entry.depth + 1
-        });
-        queue.push(childKey);
+        if (found.has(edge.childKey) || childKeyAfter(key, edge.uci, () => entry.state) !== edge.childKey) continue;
+        found.set(edge.childKey, new PositionRoute(edge.childKey, entry, edge));
       }
     }
-    chapterDiscoveryCache.clear();
-    chapterDiscoveryCache.set(cacheKey, found);
+    positionMapCache = { rep, revision: dataRevision, found };
     return found;
+  }
+
+  function describeRoute(route) {
+    let { turn, full } = route.path.length ? stateFromKey(route.path[0].parentKey) : { turn: "w", full: 1 };
+    return route.path.map((step, index) => {
+      const number = turn === "w" ? `${full}. ` : index ? "" : `${full}... `;
+      if (turn === "b") full++;
+      turn = turn === "w" ? "b" : "w";
+      return number + step.san;
+    }).join(" ");
   }
 
   function availableChapters(rep) {
     if (!rep) return [];
+    if (chapterListCache?.rep === rep && chapterListCache.revision === dataRevision) return chapterListCache.chapters;
     const reachable = repertoirePositionMap(rep);
     const chapters = [];
     for (const chapter of rep.chapters || []) {
@@ -978,14 +1112,15 @@
         id: chapter.id || `manual-${stableHash(`${chapter.rootKey}|${chapter.name}`)}`,
         type: chapter.type === "auto" ? "auto" : "manual",
         originalName: chapter.originalName || chapter.name,
-        parts: chapterNameParts(chapter.name),
+        line: describeRoute(route),
         route
       });
     }
     const nameCounts = new Map();
     for (const chapter of chapters) nameCounts.set(chapter.name, (nameCounts.get(chapter.name) || 0) + 1);
     chapters.forEach(chapter => chapter.duplicateName = (nameCounts.get(chapter.name) || 0) > 1);
-    return organizeChapterHierarchy(chapters);
+    chapterListCache = { rep, revision: dataRevision, chapters: organizeChapterHierarchy(chapters) };
+    return chapterListCache.chapters;
   }
 
   function selectedChapterId(rep) {
@@ -1277,6 +1412,10 @@
     if (!rep) return;
     if (!confirm(`Permanently delete the entire repertoire “${rep.name}”?`)) return;
     if (study.active) exitStudy();
+    clearChapterNavigation();
+    delete studyData.repertoires?.[rep.id];
+    saveStudy();
+    if (uiState.selectedChapterByRep?.[rep.id]) setSelectedChapter(rep, "");
     data.repertoires = data.repertoires.filter(item => item.id !== rep.id);
     data.deletedRepertoires ||= {};
     data.deletedRepertoires[rep.id] = Date.now();
@@ -1302,8 +1441,10 @@
   }
 
   function saveComment() {
-    const text = $(".crb-comment")?.value || "";
-    updateEdge(edge => edge.comment = text.trim());
+    const field = $(".crb-comment");
+    if (!field) return;
+    field.defaultValue = field.value;
+    updateEdge(edge => edge.comment = field.value.trim());
   }
 
   function nagSymbol(nag) {
@@ -1328,28 +1469,49 @@
       return `<section><div class="crb-title">Add line ending in ${esc(last.san)}</div><div class="crb-actions"><button data-add="included" title="Include every missing move from the starting position through the current move.">Include line</button><button data-add="preferred" title="Include the full line, but mark only the current move.">${addLabel}</button></div></section>`;
     }
     const status = edge.preferred ? ` · ${preferredBadge(rep, parentState)}` : "";
-    return `<section><div class="crb-title">Included move${status}</div><div class="crb-role-actions"><button class="crb-preferred ${edge.preferred ? "selected" : ""}" title="This mark applies only to the current move at its immediate parent position.">${label}</button><button class="danger crb-delete-move">Remove move</button></div><div class="crb-title crb-annotation-title">Annotation</div><div class="crb-nags">${[1, 2, 3, 4, 5, 6].map(nag => `<button data-nag="${nag}" class="${edge.nag === nag ? "selected" : ""}">${nagSymbol(nag)}</button>`).join("")}</div><div class="crb-title">Comment</div><textarea class="crb-comment" placeholder="Comment attached to this move">${esc(edge.comment || "")}</textarea><button class="crb-save-comment">Save comment</button></section>`;
+    return `<section><div class="crb-title">Included move${status}</div><div class="crb-role-actions"><button class="crb-preferred ${edge.preferred ? "selected" : ""}" title="This mark applies only to the current move at its immediate parent position.">${label}</button><button class="danger crb-delete-move">Remove move</button></div><div class="crb-title crb-annotation-title">Annotation</div><div class="crb-nags">${[1, 2, 3, 4, 5, 6].map(nag => `<button data-nag="${nag}" class="${edge.nag === nag ? "selected" : ""}">${nagSymbol(nag)}</button>`).join("")}</div><div class="crb-title">Comment</div><textarea class="crb-comment" data-comment-for="${esc(`${rep.id}|${stateKey(parentState)}|${edge.uci}`)}" placeholder="Comment attached to this move">${esc(edge.comment || "")}</textarea><button class="crb-save-comment">Save comment</button></section>`;
   }
 
-  function longestContinuation(rep, key, visiting = new Set()) {
-    if (!key || visiting.has(key)) return 0;
-    const cacheKey = `depth|${rep.id}|${key}`;
-    if (orderingCache.has(cacheKey)) return orderingCache.get(cacheKey);
-    const moves = Object.values(rep.positions[key]?.moves || {});
-    if (!moves.length) {
-      orderingCache.set(cacheKey, 0);
-      return 0;
+  // Longest stored line below a position. Moves are followed in one fixed order
+  // and a move back into the line being followed ends it, so a repertoire with
+  // repetitions gets the same answer every time, wherever the question starts.
+  function longestContinuation(rep, key) {
+    let depths = depthCache.get(rep);
+    if (!depths) {
+      depths = new Map();
+      depthCache.set(rep, depths);
+      measureContinuations(rep, rep.rootKey, depths);
     }
-    const nextVisiting = new Set(visiting);
-    nextVisiting.add(key);
-    let best = 0;
-    for (const edge of moves) best = Math.max(best, 1 + longestContinuation(rep, edge.childKey, nextVisiting));
-    orderingCache.set(cacheKey, best);
-    return best;
+    if (!depths.has(key)) measureContinuations(rep, key, depths);
+    return depths.get(key);
+  }
+
+  function measureContinuations(rep, rootKey, depths) {
+    const open = new Set();
+    const enter = key => {
+      open.add(key);
+      const moves = rep.positions[key]?.moves || {};
+      return { key, children: Object.keys(moves).sort().map(uci => moves[uci].childKey), next: 0, best: 0 };
+    };
+    const stack = [enter(rootKey)];
+    while (stack.length) {
+      const frame = stack[stack.length - 1];
+      if (frame.next < frame.children.length) {
+        const child = frame.children[frame.next];
+        if (depths.has(child) || open.has(child)) {
+          frame.best = Math.max(frame.best, 1 + (depths.get(child) || 0));
+          frame.next++;
+        } else stack.push(enter(child));
+        continue;
+      }
+      depths.set(frame.key, frame.best);
+      open.delete(frame.key);
+      stack.pop();
+    }
   }
 
   function edgePlyCount(rep, edge) {
-    return 1 + longestContinuation(rep, edge.childKey, new Set());
+    return 1 + longestContinuation(rep, edge.childKey);
   }
 
   function sortedEdges(rep, key) {
@@ -1392,13 +1554,7 @@
   }
 
   function stableLineId(rep, parentKey, edge) {
-    const text = `${rep.id}|${parentKey}|${edge.uci}`;
-    let hash = 2166136261;
-    for (let index = 0; index < text.length; index++) {
-      hash ^= text.charCodeAt(index);
-      hash = Math.imul(hash, 16777619);
-    }
-    return `l${(hash >>> 0).toString(36)}`;
+    return `l${stableHash(`${rep.id}|${parentKey}|${edge.uci}`)}`;
   }
 
   function lineIsOpen(id) {
@@ -1439,7 +1595,7 @@
     const badge = edge.preferred ? preferredBadge(rep, state) : "";
     const playButton = fullBoardControlAvailable()
       ? `<button class="crb-play" data-play="${edge.uci}">Play</button>`
-      : `<button class="crb-play" disabled title="Board control is disabled on real correspondence game pages.">Play</button>`;
+      : `<button class="crb-play" disabled title="${realCorrespondenceGameContext() ? "Board control is disabled on real correspondence game pages." : "Playing moves requires an Analysis, Study, or other non-game analysis board."}">Play</button>`;
     return `<div class="crb-line-card ${edge.preferred ? "preferred" : ""}"><div class="crb-line-row"><details class="crb-line-details" ${lineDetailsAttrs(id)}><summary><span class="crb-chevron">›</span><span class="crb-line-summary"><span class="crb-line-head"><b>${edge.preferred ? "★ " : ""}${esc(edge.san)}${nagSymbol(edge.nag)}</b>${badge ? `<small>${badge}</small>` : ""}</span><span class="crb-line-preview" title="${esc(preview)}">${esc(preview)}</span></span></summary>${open ? `<div class="crb-expanded-line">${edge.comment ? `<div class="crb-line-comment">${esc(edge.comment)}</div>` : ""}${next ? renderContinuationTree(rep, edge.childKey, next, new Set([parentKey]), 1) : `<div class="crb-tree-end">End of stored line</div>`}</div>` : ""}</details>${playButton}</div></div>`;
   }
 
@@ -1523,6 +1679,20 @@
     const store = studyRepStore(rep);
     const id = `${parentKey}|${uci}`;
     return store.opponentEdges[id] || (store.opponentEdges[id] = { seen: 0, lastSeenAt: 0 });
+  }
+
+  function opponentEdgeSeen(rep, parentKey, uci) {
+    return studyData.repertoires?.[rep.id]?.opponentEdges?.[`${parentKey}|${uci}`]?.seen || 0;
+  }
+
+  // The opponent reply studied least so far, mainline first among equals.
+  function leastSeenEdge(rep, key, edges) {
+    return edges.slice().sort((a, b) =>
+      opponentEdgeSeen(rep, key, a.uci) - opponentEdgeSeen(rep, key, b.uci) ||
+      (b.preferred ? 1 : 0) - (a.preferred ? 1 : 0) ||
+      edgePlyCount(rep, b) - edgePlyCount(rep, a) ||
+      (a.createdAt || 0) - (b.createdAt || 0)
+    )[0];
   }
 
   function enqueueReview(key, dueAt) {
@@ -1615,43 +1785,35 @@
     return String(a.key).localeCompare(String(b.key));
   }
 
-  function chooseIntendedLineEdge(rep, key, state) {
+  function chooseIntendedLineEdge(rep, key) {
     const edges = sortedEdges(rep, key);
     if (!edges.length) return null;
-    if (moveOwner(rep, state.turn) === "repertoire") return edges.find(edge => edge.preferred) || edges[0];
-    return edges.slice().sort((a, b) => {
-      const aStat = opponentEdgeStat(rep, key, a.uci);
-      const bStat = opponentEdgeStat(rep, key, b.uci);
-      if (aStat.seen !== bStat.seen) return aStat.seen - bStat.seen;
-      const marked = (b.preferred ? 1 : 0) - (a.preferred ? 1 : 0);
-      if (marked) return marked;
-      const depth = edgePlyCount(rep, b) - edgePlyCount(rep, a);
-      if (depth) return depth;
-      return (a.createdAt || 0) - (b.createdAt || 0);
-    })[0];
+    if (moveOwner(rep, turnOfKey(key)) === "repertoire") return edges.find(edge => edge.preferred) || edges[0];
+    return leastSeenEdge(rep, key, edges);
   }
 
-  function completeStudyPath(rep, target) {
+  function completeStudyPath(rep, target, choices = new Map()) {
     const path = target.path.slice();
     let key = target.key;
-    let state = target.state;
     const visited = new Set([study.scopeRootKey, ...path.map(step => step.childKey)]);
     for (let guard = 0; guard < 200; guard++) {
-      const edge = chooseIntendedLineEdge(rep, key, state);
-      if (!edge) break;
-      const next = applyUci(state, edge.uci);
-      if (!next || visited.has(edge.childKey)) break;
+      if (!choices.has(key)) {
+        const chosen = chooseIntendedLineEdge(rep, key);
+        choices.set(key, chosen && childKeyAfter(key, chosen.uci) ? chosen : null);
+      }
+      const edge = choices.get(key);
+      if (!edge || visited.has(edge.childKey)) break;
       path.push({ parentKey: key, uci: edge.uci, childKey: edge.childKey, san: edge.san });
       visited.add(edge.childKey);
       key = edge.childKey;
-      state = next;
     }
     return path;
   }
 
   function studyLineVariantCount(rep, catalog) {
     const variants = new Set();
-    for (const target of catalog) variants.add(completeStudyPath(rep, target).map(step => step.uci).join(" "));
+    const choices = new Map();
+    for (const target of catalog) variants.add(completeStudyPath(rep, target, choices).map(step => step.uci).join(" "));
     return variants.size;
   }
 
@@ -2161,16 +2323,7 @@
       const forced = forcedUci ? edges.find(edge => edge.uci === forcedUci) : null;
       if (forced) return forced;
     }
-    return edges.slice().sort((a, b) => {
-      const aStat = opponentEdgeStat(rep, key, a.uci);
-      const bStat = opponentEdgeStat(rep, key, b.uci);
-      if (aStat.seen !== bStat.seen) return aStat.seen - bStat.seen;
-      const marked = (b.preferred ? 1 : 0) - (a.preferred ? 1 : 0);
-      if (marked) return marked;
-      const depth = edgePlyCount(rep, b) - edgePlyCount(rep, a);
-      if (depth) return depth;
-      return (a.createdAt || 0) - (b.createdAt || 0);
-    })[0];
+    return leastSeenEdge(rep, key, edges);
   }
 
   function queueOpponentStudyMove(edge, key, correction = false, delay = OPPONENT_PLAY_DELAY) {
@@ -2293,7 +2446,7 @@
     for (let guard = 0; guard < 120 && state && !visited.has(key); guard++) {
       visited.add(key);
       if (moveOwner(rep, state.turn) === "repertoire" && sortedEdges(rep, key).length) keys.push(key);
-      const edge = chooseIntendedLineEdge(rep, key, state);
+      const edge = chooseIntendedLineEdge(rep, key);
       if (!edge) break;
       state = applyUci(state, edge.uci);
       key = edge.childKey;
@@ -2412,11 +2565,11 @@
     };
   }
 
-  function handleStudyWrong(rep, parentState, parentKey, move, answerOverride = null, correctionMismatch = false) {
+  function handleStudyWrong(rep, parentState, parentKey, move, parentIndex, answerOverride = null, correctionMismatch = false) {
     if (!correctionMismatch) recordStudyWrong(rep, parentKey);
     const edges = sortedEdges(rep, parentKey);
     const answer = answerOverride || edges.find(edge => edge.preferred) || edges[0] || null;
-    if (!study.correction) study.correction = correctionContextFromHistory(Math.max(0, cursor - 1), parentKey, answer);
+    if (!study.correction) study.correction = correctionContextFromHistory(parentIndex, parentKey, answer);
     else {
       study.correction.active = false;
       study.correction.pending = true;
@@ -2441,7 +2594,7 @@
     });
   }
 
-  function handleStudyForwardMove(parentState, move, childState, source) {
+  function handleStudyForwardMove(parentState, move, source, parentIndex) {
     clearTimeout(study.timer);
     study.timer = null;
     const rep = active();
@@ -2509,7 +2662,7 @@
       const atFailure = parentKey === correction.failureKey;
       const expectedEdge = expectedUci ? sortedEdges(rep, parentKey).find(candidate => candidate.uci === expectedUci) || null : null;
       if (!edge || (!atFailure && expectedUci && edge.uci !== expectedUci)) {
-        handleStudyWrong(rep, parentState, parentKey, move, expectedEdge, !!edge);
+        handleStudyWrong(rep, parentState, parentKey, move, parentIndex, expectedEdge, !!edge);
         return;
       }
       if (!atFailure) {
@@ -2525,7 +2678,7 @@
     }
 
     if (!edge) {
-      handleStudyWrong(rep, parentState, parentKey, move);
+      handleStudyWrong(rep, parentState, parentKey, move, parentIndex);
       return;
     }
 
@@ -2552,7 +2705,7 @@
       const child = history[index];
       if (!parent || !child?.move) continue;
       const source = sourceForStudyTransition(parent.state, child.move);
-      handleStudyForwardMove(parent.state, child.move, child.state, source);
+      handleStudyForwardMove(parent.state, child.move, source, index - 1);
       if (["wrong", "rewinding", "navigated", "complete"].includes(study.phase)) break;
     }
   }
@@ -2763,8 +2916,10 @@
       : "";
     const masteryHtml = `<div class="crb-mastery"><div class="crb-mastery-head"><span>Position mastery · ${mastery.label}</span><span>${mastery.percent}%</span></div><div class="crb-mastery-track" role="progressbar" aria-label="Position mastery" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${mastery.percent}"><span style="width:${mastery.percent}%"></span></div><div class="crb-mastery-note">${mastery.established} of ${mastery.total} decision positions established</div></div>`;
     const lineFinished = study.phase === "complete" || study.phase === "optional-mastered";
-    const lineMeta = study.lineVariantCount <= 1 ? "Single-line study" : `Line ${lineFinished ? Math.max(1, study.lineCount) : study.lineCount + 1} of ${study.lineVariantCount}`;
-    return `<section class="crb-study"><div class="crb-study-top"><div><div class="crb-title">Study mode</div><b>${targetLabel}</b></div><div class="crb-study-score">${study.correctCount} correct · ${study.mistakeCount} missed</div></div>${masteryHtml}<label class="crb-study-option"><input class="crb-auto-continue-comments" type="checkbox" ${autoContinueChecked}><span>Auto-continue comments</span>${autoContinueHint}</label><div class="crb-study-message ${study.phase === "wrong" ? "wrong" : study.phase === "feedback" ? "correct" : ""}">${esc(study.message || "Preparing study line…")}</div>${studyPositionDue(stat) ? `<div class="crb-review-badge">Needs review</div>` : ""}${comment ? `<div class="crb-study-comment">${esc(comment)}</div>` : ""}${extra}${controls ? `<div class="crb-study-controls">${controls}</div>` : ""}<div class="crb-study-meta">${lineMeta} · ${study.decisionCount} decisions</div></section>`;
+    // Practice goes on after every line has been shown once.
+    const lineNumber = lineFinished ? Math.max(1, study.lineCount) : study.lineCount + 1;
+    const lineMeta = study.lineVariantCount <= 1 ? "Single-line study" : `Line ${lineNumber}${lineNumber <= study.lineVariantCount ? ` of ${study.lineVariantCount}` : ""}`;
+    return `<section class="crb-study"><div class="crb-study-top"><div><div class="crb-title">Study mode</div><b>${esc(targetLabel)}</b></div><div class="crb-study-score">${study.correctCount} correct · ${study.mistakeCount} missed</div></div>${masteryHtml}<label class="crb-study-option"><input class="crb-auto-continue-comments" type="checkbox" ${autoContinueChecked}><span>Auto-continue comments</span>${autoContinueHint}</label><div class="crb-study-message ${study.phase === "wrong" ? "wrong" : study.phase === "feedback" ? "correct" : ""}">${esc(study.message || "Preparing study line…")}</div>${studyPositionDue(stat) ? `<div class="crb-review-badge">Needs review</div>` : ""}${comment ? `<div class="crb-study-comment">${esc(comment)}</div>` : ""}${extra}${controls ? `<div class="crb-study-controls">${controls}</div>` : ""}<div class="crb-study-meta">${lineMeta} · ${study.decisionCount} decisions</div></section>`;
   }
 
   function renderPositionMoves(rep, pos, state) {
@@ -2789,7 +2944,12 @@
 
   function authMessage(message) {
     return new Promise(resolve => {
-      chrome.runtime.sendMessage(message, response => resolve(response || { ok: false, error: chrome.runtime.lastError?.message || "Extension messaging failed." }));
+      try {
+        chrome.runtime.sendMessage(message, response => {
+          const failure = chrome.runtime.lastError?.message;
+          resolve(response || { ok: false, error: failure || "Extension messaging failed." });
+        });
+      } catch (error) { resolve({ ok: false, error: error?.message || "Extension messaging failed." }); }
     });
   }
 
@@ -3005,6 +3165,8 @@
         clearLivePracticeTimers(); livePractice.expectedAuto = null; livePractice.retryAuto = null; livePractice.moves++; automaticMoveConfirmed = true;
       }
     }
+    // A quick reply arrives while the previous explanation is still showing.
+    clearLivePracticeTimers();
     livePractice.timer = setTimeout(advanceLivePractice, automaticMoveConfirmed ? LIVE_MOVE_EXPLANATION_MIN_MS : 100);
   }
 
@@ -3018,7 +3180,6 @@
     const root = $("#" + ROOT);
     if (!root) return;
     root.dataset.site = SITE;
-    orderingCache.clear();
     const rep = active();
     const state = currentState();
     const pos = currentPos(rep);
@@ -3051,7 +3212,13 @@
       .map(rating => `<option value="${rating}" ${rating === maiaRating ? "selected" : ""}>${rating}</option>`).join("");
     const chapterContext = rep ? `<section class="crb-control-section crb-chapter-section"><div class="crb-title">Chapters</div><select class="crb-chapter-select" ${study.active || livePractice.active ? "disabled" : ""}><option value="">All chapters</option>${chapterOptions}</select>${chapterSource}${chapterNavigation ? `<div class="crb-inline-note">Moving board to ${esc(chapterNavigation.chapterName)}…</div>` : ""}${buildTab ? `<div class="crb-toolbar crb-chapter-actions"><button class="crb-create-chapter" ${!currentPositionStored ? `disabled title="Include this position in the repertoire first."` : ""}>Create chapter</button><button class="crb-rename-chapter" ${chapterActionDisabled}>Rename</button><button class="danger crb-delete-chapter" ${chapterActionDisabled}>Delete chapter label</button></div>` : ""}</section>` : "";
 
+    // Rebuilding the panel must not lose a comment being typed or the scroll position.
+    const oldField = $(".crb-comment", root);
+    const oldBody = $(".crb-body", root);
+    const scrollTop = oldBody?.scrollTop || 0;
+    const wasFocused = !!oldField && document.activeElement === oldField;
     root.innerHTML = `<div class="crb-head" title="Drag to move"><div class="crb-head-title"><span class="crb-drag-handle" aria-hidden="true">⠿</span><b>${livePractice.active ? "Live Repertoire Practice" : study.active ? "Repertoire Study" : "Repertoire Builder"}</b></div><button class="crb-collapse">${root.classList.contains("collapsed") ? "＋" : "−"}</button></div><div class="crb-body">
+      ${saveError ? `<div class="crb-inline-note warning">${esc(saveError)}</div>` : ""}
       <div class="crb-tabs" role="tablist" aria-label="Repertoire mode"><button class="crb-tab ${buildTab ? "selected" : ""}" data-panel-tab="build" role="tab" aria-selected="${buildTab}">Build</button><button class="crb-tab ${!buildTab ? "selected" : ""}" data-panel-tab="study" role="tab" aria-selected="${!buildTab}">Practice</button></div>
       <div class="crb-row"><select class="crb-select" ${study.active || livePractice.active ? "disabled" : ""}><option value="">Select repertoire…</option>${data.repertoires.map(item => `<option value="${item.id}" ${item.id === data.activeId ? "selected" : ""}>${esc(item.name)} — ${item.color}</option>`).join("")}</select>${buildTab ? `<button class="crb-new" ${study.active || livePractice.active ? "disabled" : ""}>New</button>` : ""}</div>
       ${buildTab && !study.active && !livePractice.active ? `<div class="crb-toolbar crb-repertoire-actions">${rep ? `<button class="crb-rename">Rename</button>` : ""}<button class="crb-import">Import PGN</button>${rep ? `<button class="crb-export">Export PGN</button><button class="danger crb-delete-rep">Delete</button>` : ""}</div>` : ""}
@@ -3066,6 +3233,15 @@
       ${rep && !study.active && !livePractice.active ? renderPositionMoves(rep, pos, state) : !rep ? `<div class="crb-empty">${buildTab ? "Create a named White or Black repertoire." : "Select a repertoire to prepare a study session."}</div>` : ""}
       <input class="crb-file" type="file" accept=".pgn,text/plain" hidden>
       <div class="crb-foot">Stored locally in extension cache. Hidden during live human games.</div></div>`;
+    const field = $(".crb-comment", root);
+    if (field && oldField && field.dataset.commentFor === oldField.dataset.commentFor) {
+      if (oldField.value !== oldField.defaultValue) field.value = oldField.value;
+      if (wasFocused) {
+        field.focus({ preventScroll: true });
+        field.setSelectionRange(oldField.selectionStart, oldField.selectionEnd);
+      }
+    }
+    if (scrollTop) $(".crb-body", root).scrollTop = scrollTop;
     bind();
     renderBoardAnnotations(rep, state, edge);
   }
@@ -3226,8 +3402,6 @@
     root.style.left = `${position.left}px`;
     root.style.top = `${position.top}px`;
     root.style.right = "auto";
-    uiState.left = position.left;
-    uiState.top = position.top;
   }
 
   function initPanelDrag(root) {
@@ -3666,6 +3840,7 @@
   }
 
   function observe() {
+    if (stopped) return;
     const board = findBoard();
     if (!board) {
       setTimeout(observe, 700);
@@ -3675,7 +3850,7 @@
     boardAnnotationResizeObserver?.disconnect();
     boardObserver = new MutationObserver(boardMutated);
     boardObserver.observe(board, { subtree: true, childList: true, attributes: true, attributeFilter: ["class", "style", "data-square"] });
-    boardAnnotationResizeObserver = new ResizeObserver(() => renderBoardAnnotations(active(), currentState(), edgeAtCurrent()));
+    boardAnnotationResizeObserver = new ResizeObserver(scheduleBoardAnnotations);
     boardAnnotationResizeObserver.observe(board);
     observedStateToken = "";
     if (SITE === "lichess") syncLichessObservedPosition();
@@ -3700,12 +3875,11 @@
   }
 
   function serialize(rep) {
-    function line(key, state, path = new Set()) {
-      if (path.has(key)) return "";
-      const nextPath = new Set(path);
-      nextPath.add(key);
+    const path = new Set();
+    function line(key, state) {
       const sorted = sortedEdges(rep, key);
       if (!sorted.length) return "";
+      path.add(key);
       const main = sorted[0];
       let out = moveText(rep, main, state);
       for (const alternative of sorted.slice(1)) {
@@ -3714,16 +3888,17 @@
         // PGN represents a finite move tree. Writing the move that returns to
         // an ancestor preserves the repetition; stopping there keeps export
         // finite and lets import reconstruct the same position graph.
-        const continuation = altState && !nextPath.has(alternative.childKey)
-          ? line(alternative.childKey, altState, nextPath)
+        const continuation = altState && !path.has(alternative.childKey)
+          ? line(alternative.childKey, altState)
           : "";
         if (continuation) branch += " " + continuation;
         out += ` (${branch})`;
       }
       const childState = applyUci(state, main.uci);
-      const continuation = childState && !nextPath.has(main.childKey)
-        ? line(main.childKey, childState, nextPath)
+      const continuation = childState && !path.has(main.childKey)
+        ? line(main.childKey, childState)
         : "";
+      path.delete(key);
       if (continuation) out += " " + continuation;
       return out;
     }
@@ -3749,12 +3924,14 @@
 
   function moveText(rep, edge, state) {
     const prefix = state.turn === "w" ? `${state.full}.` : `${state.full}...`;
-    const comment = formatPgnComment(rep, edge.childKey, edge.comment).trim();
+    // PGN has no place for a note on a position itself, so it follows the move.
+    const positionNote = edge.childKey === rep.rootKey ? "" : rep.positions[edge.childKey]?.comment;
+    const comment = formatPgnComment(rep, edge.childKey, mergeComment(edge.comment, positionNote)).trim();
     return `${prefix} ${edge.san}${edge.nag ? ` $${edge.nag}` : ""}${comment ? ` ${comment}` : ""}`;
   }
 
   function applyUci(state, uci) {
-    const move = C.legal(state).find(candidate => candidate.from + candidate.to + (candidate.promotion || "") === uci);
+    const move = C.moveUci(state, uci);
     return move ? C.apply(state, move) : null;
   }
 
@@ -3837,6 +4014,14 @@
     return state;
   }
 
+  // Several games, or several routes in one game, can comment on the same move.
+  function mergeComment(existing, added) {
+    const current = String(existing || "").trim();
+    const text = String(added || "").trim();
+    if (!text || current.includes(text)) return current;
+    return current ? `${current}\n\n${text}` : text;
+  }
+
   function importPositionComment(rep, key, text, edge = null) {
     const lines = String(text || "").replace(/\r\n?/g, "\n").split("\n");
     let index = 0;
@@ -3861,8 +4046,9 @@
     }
     while (index < lines.length && !lines[index].trim()) index += 1;
     const humanComment = lines.slice(index).join("\n").trim();
-    if (edge) edge.comment = humanComment;
-    else if (humanComment) ensurePos(rep, key).comment = humanComment;
+    if (!humanComment) return;
+    const target = edge || ensurePos(rep, key);
+    target.comment = mergeComment(target.comment, humanComment);
   }
 
   function importPgn(text, fileName = "", options = {}) {
@@ -3874,18 +4060,36 @@
     const color = headerColor === "black" ? "black" : "white";
     const fileBase = fileName.replace(/\.[^.]+$/, "").replace(/[_-]+/g, " ").trim();
     const requestedName = pgnHeader(firstHeaders, "StudyName") || pgnHeader(firstHeaders, "Event") || fileBase || `${color === "white" ? "White" : "Black"} Repertoire`;
-    const rep = repertoireRecord(uniqueRepertoireName(requestedName), color, pgnStartState(firstHeaders));
-    let skippedLines = 0;
-    let skippedGames = 0;
+    // One game with an unreadable starting position does not spoil the others.
+    let waiting = [];
+    let startError = null;
     for (const game of games) {
-      const start = pgnStartState(game.headers);
-      // Later games join the tree only where it already reaches their start.
-      if (stateKey(start) !== rep.rootKey && !rep.positions[stateKey(start)]) {
-        skippedGames++;
-        continue;
-      }
-      skippedLines += importMovetext(rep, game.body, start, addAutomaticChapters);
+      try { waiting.push({ body: game.body, start: pgnStartState(game.headers) }); }
+      catch (error) { startError ||= error; }
     }
+    if (!waiting.length) throw startError;
+    let skippedGames = games.length - waiting.length;
+    let skippedLines = 0;
+    // The tree starts at the normal starting position if any game does.
+    const root = waiting.some(game => stateKey(game.start) === stateKey(INITIAL)) ? INITIAL : waiting[0].start;
+    const rep = repertoireRecord(uniqueRepertoireName(requestedName), color, root);
+    // A game from another position joins only where the tree reaches it, which
+    // may take a game further down the file.
+    for (let joined = true; joined && waiting.length;) {
+      joined = false;
+      const later = [];
+      for (const game of waiting) {
+        const key = stateKey(game.start);
+        if (key !== rep.rootKey && !rep.positions[key]) {
+          later.push(game);
+          continue;
+        }
+        joined = true;
+        skippedLines += importMovetext(rep, game.body, game.start, addAutomaticChapters);
+      }
+      waiting = later;
+    }
+    skippedGames += waiting.length;
     rep.updatedAt = Date.now();
     data.repertoires.push(rep);
     data.activeId = rep.id;
@@ -3895,7 +4099,7 @@
   }
 
   function importMovetext(rep, body, startState, addAutomaticChapters) {
-    const tokens = body.match(/\{[^}]*\}|;[^\n]*|\$\d+|\(|\)|1-0|0-1|1\/2-1\/2|\*|\d+\.(?:\.\.)?|[^\s(){};]+/g) || [];
+    const tokens = body.match(/\{[^}]*\}|;[^\n]*|\$\d+|\(|\)|1-0|0-1|1\/2-1\/2|\*|\d+\.(?:\.\.)?|[^\s(){};$]+/g) || [];
     let index = 0;
     let state = startState;
     let key = stateKey(startState);
@@ -3905,6 +4109,9 @@
     let broken = false;
     let skippedLines = 0;
     const stack = [];
+    // A comment that opens a variation describes the move after it.
+    let opening = [];
+    const glyphs = { "!": 1, "?": 2, "!!": 3, "??": 4, "!?": 5, "?!": 6 };
     while (index < tokens.length) {
       const token = tokens[index++];
       if (/^\d+\./.test(token) || /^(1-0|0-1|1\/2-1\/2|\*)$/.test(token)) continue;
@@ -3913,9 +4120,11 @@
         state = lastEdge ? lastEdge.parentState : state;
         key = lastEdge ? lastEdge.parentKey : key;
         lastEdge = null;
+        opening = [];
         continue;
       }
       if (token === ")") {
+        opening = [];
         const entry = stack.pop();
         if (entry) {
           state = entry.state;
@@ -3927,14 +4136,19 @@
       }
       if (broken) continue;
       if (token.startsWith("{")) {
-        importPositionComment(rep, key, token.slice(1, -1), lastEdge?.edge || null);
+        if (!lastEdge && stack.length) opening.push(token.slice(1, -1));
+        else importPositionComment(rep, key, token.slice(1, -1), lastEdge?.edge || null);
         continue;
       }
       if (/^\$\d+$/.test(token)) {
         if (lastEdge && /^\$[1-6]$/.test(token)) lastEdge.edge.nag = +token.slice(1);
         continue;
       }
-      // Rest-of-line comments and free-standing evaluation glyphs.
+      if (lastEdge && glyphs[token]) {
+        lastEdge.edge.nag = glyphs[token];
+        continue;
+      }
+      // Rest-of-line comments and other free-standing evaluation glyphs.
       if (token.startsWith(";") || /^(?:[!?±∓∞=+\-\/]+|e\.p\.)$/i.test(token)) continue;
       const move = C.moveSan(state, token);
       if (!move) {
@@ -3961,8 +4175,12 @@
           updatedAt: Date.now()
         };
       }
+      const glyph = glyphs[token.match(/[!?]+$/)?.[0]];
+      if (glyph) edge.nag = glyph;
       const childWasStored = !!rep.positions[childKey];
       ensurePos(rep, childKey);
+      for (const text of opening) importPositionComment(rep, childKey, text, edge);
+      opening = [];
       if (addAutomaticChapters && !childWasStored) createAutomaticChapterForPosition(rep, childKey);
       lastEdge = { edge, parentState: state, parentKey: key };
       state = next;
@@ -3984,11 +4202,13 @@
       names.add(official.name.toLocaleLowerCase());
     }
     if (previousActiveId && data.repertoires.some(rep => rep.id === previousActiveId)) data.activeId = previousActiveId;
-    await save();
+    if (!(await save())) return;
     await chrome.storage.local.set({ [OFFICIAL_REPERTOIRES_STORE]: { version: OFFICIAL_REPERTOIRES_VERSION, installedAt: Date.now() } });
   }
 
   function teardownForUnsafeContext() {
+    // Page listeners outlive the panel; this keeps them from drawing on a live game.
+    stopped = true;
     clearStudyTimers();
     clearLivePracticeTimers();
     clearChapterNavigation();
@@ -3998,6 +4218,9 @@
     if (sampleTimer !== null) clearTimeout(sampleTimer);
     if (quietTimer !== null) clearTimeout(quietTimer);
     if (burstPoll !== null) clearInterval(burstPoll);
+    if (includedMoveSyncTimer) clearTimeout(includedMoveSyncTimer);
+    study = freshStudyState();
+    livePractice = freshLivePracticeState();
     $("#" + ROOT)?.remove();
     if (safetyTimer !== null) clearInterval(safetyTimer);
     safetyTimer = null;
@@ -4048,11 +4271,14 @@
     applyPanelPosition();
     window.addEventListener("resize", () => requestAnimationFrame(() => {
       applyPanelPosition();
-      renderBoardAnnotations(active(), currentState(), edgeAtCurrent());
-      saveUi();
+      scheduleBoardAnnotations();
     }));
-    window.addEventListener("scroll", () => renderBoardAnnotations(active(), currentState(), edgeAtCurrent()), true);
+    window.addEventListener("scroll", event => {
+      if (!$("#" + ROOT)?.contains(event.target)) scheduleBoardAnnotations();
+    }, true);
     const handleNavigationKey = event => {
+      // Arrow keys in the panel's own fields do not move the board.
+      if ($("#" + ROOT)?.contains(event.target)) return;
       if (event.key === "ArrowLeft" || event.key === "ArrowRight" || event.key === "Home" || event.key === "End") {
         lastNavigationIntentAt = performance.now();
         if (chapterNavigation && event.isTrusted) {
@@ -4072,18 +4298,20 @@
         lastBoardPointerAt = performance.now();
       } else if (!panel?.contains(event.target)) lastNavigationIntentAt = performance.now();
     }, true);
-    document.addEventListener("pointerup", () => {
+    const releaseBoard = () => {
       if (!boardPointerDown) return;
       boardPointerDown = false;
       setTimeout(capturePlacement, 20);
-    }, true);
+    };
+    document.addEventListener("pointerup", releaseBoard, true);
+    document.addEventListener("pointercancel", releaseBoard, true);
     document.documentElement.addEventListener("crb-lichess-state", () => {
-      if (SITE !== "lichess") return;
+      if (SITE !== "lichess" || stopped) return;
       syncLichessObservedPosition();
       scheduleRender();
     });
     document.documentElement.addEventListener("crb-chesscom-state", () => {
-      if (SITE !== "chesscom") return;
+      if (SITE !== "chesscom" || stopped) return;
       if (definitelyUnsafeLiveContext()) {
         teardownForUnsafeContext();
         return;

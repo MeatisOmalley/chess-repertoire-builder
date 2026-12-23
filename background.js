@@ -52,6 +52,10 @@ function parseExplorer(text) {
   return records[records.length - 1] || {};
 }
 
+// The explorer writes castling as the king taking its own rook (e1h1).
+const CASTLING = { e1h1: "e1g1", e1a1: "e1c1", e8h8: "e8g8", e8a8: "e8c8" };
+const standardUci = move => /^O-O/.test(move.san || "") ? CASTLING[move.uci] || move.uci : move.uci;
+
 async function getExplorer(fen, rating) {
   const auth = await authRecord();
   if (!auth) return { available: false, authRequired: true, total: 0, moves: [] };
@@ -71,7 +75,7 @@ async function getExplorer(fen, rating) {
   if (!response.ok) throw new Error(`Opening explorer request failed (${response.status})`);
   const data = parseExplorer(await response.text());
   const reportedTotal = Number(data.white || 0) + Number(data.draws || 0) + Number(data.black || 0);
-  const moves = (data.moves || []).map(move => ({ uci: move.uci, games: Number(move.white || 0) + Number(move.draws || 0) + Number(move.black || 0) }));
+  const moves = (data.moves || []).map(move => ({ uci: standardUci(move), games: Number(move.white || 0) + Number(move.draws || 0) + Number(move.black || 0) }));
   // The bot draws from these move weights, so use their sum as the sample
   // total displayed to the player. This also avoids relying on a root summary
   // whose shape can differ across Explorer response formats.

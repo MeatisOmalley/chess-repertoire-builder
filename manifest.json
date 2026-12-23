@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Chess Repertoire Builder",
-  "version": "3.2.0",
+  "version": "3.3.0",
   "description": "Build, organize, and practice chess repertoires on Chess.com and Lichess.",
   "background": { "service_worker": "background.js" },
   "content_scripts": [
@@ -45,7 +45,7 @@
       "run_at": "document_idle"
     }
   ],
-  "permissions": ["identity", "storage"],
+  "permissions": ["identity", "storage", "unlimitedStorage"],
   "host_permissions": ["https://explorer.lichess.ovh/*", "https://lichess.org/*"],
   "content_security_policy": {
     "extension_pages": "script-src 'self' 'wasm-unsafe-eval'; object-src 'self'"
