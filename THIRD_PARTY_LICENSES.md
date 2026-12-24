@@ -1,15 +1,15 @@
 # Third-party software and model notices
 
-## Maia-3
+## Marvin
 
-The bundled `maia3/maia3_simplified.onnx` model originates from the open-source Maia Chess project maintained by the University of Toronto CSSLab.
+The bundled `marvin/marvin_23m_fp16.onnx` is the unmodified 23M-parameter Marvin model, which predicts human chess moves. `marvin-client.js` prepares its inputs as its model card describes.
 
-- Project: https://github.com/CSSLab/maia3
-- Browser platform: https://github.com/CSSLab/maia-platform-frontend
-- Maia-3 model license: GNU Affero General Public License v3.0
-- Browser-platform license: GNU General Public License v3.0
+- Project and source: https://github.com/zingalorp/Marvin
+- Model weights: https://huggingface.co/holymolyyy/marvin-onnx
+- Paper: https://arxiv.org/abs/2611.33106
+- License: GNU General Public License v3.0
 
-The complete license texts are included as `LICENSE-MAIA3-AGPL-3.0.txt` and `LICENSE-MAIA-FRONTEND-GPL-3.0.txt`.
+The complete license text is included as `LICENSE`.
 
 ## ONNX Runtime Web 1.23.0
 

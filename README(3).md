@@ -45,10 +45,10 @@ Ordinary live human round pages are blocked. The extension is initialized only a
 - The top-level **Practice** tab has separate **Study** and **Live Practice** setup views. Switching views never starts a session.
 - Study prompts for your repertoire moves.
 - Automatically plays included opponent responses.
-- **Live Practice** is separate from ordinary lesson Study. Click **Connect Lichess** once to authorize its opening-explorer access with OAuth PKCE; the locally stored token is used only for explorer requests and can be revoked with **Disconnect**. Its single **Rating** setting applies to both the Lichess opening explorer and Maia. Explorer requests pool the three nearest Lichess rating brackets (for example, 600 uses 400, 1000, and 1200), then sample replies by their combined game frequencies.
+- **Live Practice** is separate from ordinary lesson Study. Click **Connect Lichess** once to authorize its opening-explorer access with OAuth PKCE; the locally stored token is used only for explorer requests and can be revoked with **Disconnect**. Its single **Rating** setting applies to both the Lichess opening explorer and Marvin, which plays between 1200 and 2500 and uses the nearest of those outside that range. Explorer requests pool the three nearest Lichess rating brackets (for example, 600 uses 400, 1000, and 1200), then sample replies by their combined game frequencies.
 - By default the live opponent may choose any legal explorer move. **Restrict bot to repertoire moves** limits it to saved replies when such replies exist; if none exist it reverts to explorer moves.
-- Explorer data is considered viable at 200 games. Below that threshold (or if the explorer cannot be reached), restricted play uses a weighted/random saved reply when one exists; otherwise bundled Maia selects a legal move locally at the chosen fallback rating.
-- Maia inference runs locally in a background worker. It is not loaded or queried while viable explorer data is available.
+- Explorer data is considered viable at 200 games. Below that threshold (or if the explorer cannot be reached), restricted play uses a weighted/random saved reply when one exists; otherwise bundled Marvin selects a legal move locally at the chosen fallback rating.
+- Marvin sees the recent moves of the game as well as the position. Its inference runs locally in a background worker. It is not loaded or queried while viable explorer data is available.
 - Uses balanced autoplay pacing: opponent moves appear after about 275 ms, and ordinary correct moves advance after about 350 ms.
 - Accepts every included move as correct.
 - When you choose a non-preferred accepted move, offers:
@@ -103,7 +103,7 @@ To update while preserving cached repertoires, replace the files inside the fold
 
 Repertoires, UI state, and Study progress are stored in `chrome.storage.local`. PGN is generated on export; Study statistics are not embedded into the exported PGN.
 
-The bundled Maia model is approximately 46 MB and ONNX Runtime Web adds approximately 12 MB. These are loaded only when Maia-selected replies are enabled.
+The bundled Marvin model is approximately 47 MB and ONNX Runtime Web adds approximately 12 MB. These are loaded only when Marvin-selected replies are enabled.
 
 ## Version 2.7.0
 

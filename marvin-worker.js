@@ -10,7 +10,7 @@ function initializeRuntime(runtimeBase) {
 
 async function loadModel(modelUrl) {
   const response = await fetch(modelUrl);
-  if (!response.ok) throw new Error(`Could not load Maia model (${response.status})`);
+  if (!response.ok) throw new Error(`Could not load Marvin model (${response.status})`);
   const bytes = await response.arrayBuffer();
   return ort.InferenceSession.create(bytes, { executionProviders: ["wasm"] });
 }
@@ -26,16 +26,22 @@ self.onmessage = async event => {
       return;
     }
     if (message.type !== "infer") return;
-    if (!sessionPromise) throw new Error("Maia has not been initialized");
+    if (!sessionPromise) throw new Error("Marvin has not been initialized");
     const session = await sessionPromise;
+    const input = message.input;
+    const floats = (data, ...shape) => new ort.Tensor("float32", data, [1, ...shape]);
     const result = await session.run({
-      tokens: new ort.Tensor("float32", new Float32Array(message.tokens), [1, 64, 12]),
-      elo_self: new ort.Tensor("float32", Float32Array.from([message.selfRating]), [1]),
-      elo_oppo: new ort.Tensor("float32", Float32Array.from([message.opponentRating]), [1])
-    });
-    if (!result.logits_move?.data) throw new Error(`Maia model returned no move policy (outputs: ${Object.keys(result).join(", ") || "none"})`);
-    const logits = new Float32Array(result.logits_move.data);
-    self.postMessage({ type: "result", id: message.id, logits: logits.buffer }, [logits.buffer]);
+      board_history: new ort.Tensor("int64", BigInt64Array.from(input.boards, BigInt), [1, 8, 64]),
+      time_history: floats(input.times, 8),
+      rep_flags: floats(input.repeats, 8),
+      castling: floats(input.castling, 4),
+      ep_mask: floats(input.enPassant, 64),
+      scalars: floats(input.scalars, 9),
+      legal_mask: new ort.Tensor("bool", input.legal, [1, 4096])
+    }, ["move_logits", "promo_logits"]);
+    const moves = new Float32Array(result.move_logits.data);
+    const promotions = new Float32Array(result.promo_logits.data);
+    self.postMessage({ type: "result", id: message.id, moves: moves.buffer, promotions: promotions.buffer }, [moves.buffer, promotions.buffer]);
   } catch (error) {
     self.postMessage({ type: "error", id: message.id, message: error?.message || String(error) });
   }

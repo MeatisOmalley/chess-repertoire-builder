@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Chess Repertoire Builder",
-  "version": "3.4.0",
+  "version": "3.5.0",
   "description": "Build, organize, and practice chess repertoires on Chess.com and Lichess.",
   "background": { "service_worker": "background.js" },
   "content_scripts": [
@@ -36,7 +36,7 @@
       ],
       "js": [
         "chess-core.js",
-        "maia-client.js",
+        "marvin-client.js",
         "content.js"
       ],
       "css": [
@@ -56,8 +56,8 @@
         "opening-chapters.json",
         "official-repertoires/Danish_Gambit_-_Official.pgn",
         "official-repertoires/Stafford_Gambit_-_Official.pgn",
-        "maia-worker.js",
-        "maia3/maia3_simplified.onnx",
+        "marvin-worker.js",
+        "marvin/marvin_23m_fp16.onnx",
         "ort/ort.wasm.min.js",
         "ort/ort-wasm-simd-threaded.mjs",
         "ort/ort-wasm-simd-threaded.wasm"

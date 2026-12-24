@@ -1,7 +1,7 @@
 "use strict";
 (() => {
   const C = window.CRBChess;
-  const MAIA = window.CRBMaia;
+  const MARVIN = window.CRBMarvin;
   const ROOT = "crb-panel";
   const SITE = /(^|\.)lichess\.org$/i.test(location.hostname) ? "lichess" : "chesscom";
   const SITE_LABEL = SITE === "lichess" ? "Lichess" : "Chess.com";
@@ -3208,6 +3208,11 @@
     attemptLiveAutoMove(retry.fromKey, retry.uci);
   }
 
+  // The current position and up to eight before it, newest first.
+  function recentFens() {
+    return history.slice(Math.max(0, cursor - 8), cursor + 1).reverse().map(entry => C.fen(entry.state));
+  }
+
   async function advanceLivePractice() {
     const rep = active();
     if (!livePractice.active) return;
@@ -3264,19 +3269,20 @@
       livePractice.source = explorer.available ? `Repertoire fallback · ${explorer.total || 0} games` : "Repertoire fallback";
       livePractice.message = "Explorer data is insufficient; choosing a repertoire reply.";
     } else {
-      livePractice.source = `Maia ${rating}`;
+      const marvin = `Marvin ${MARVIN.effectiveRating(rating)}`;
+      livePractice.source = marvin;
       livePractice.message = explorer.authRequired
-        ? `Lichess login is required for explorer data; using Maia ${rating}.`
+        ? `Lichess login is required for explorer data; using ${marvin}.`
         : explorer.error
-          ? `Explorer request failed (${explorer.error}); using Maia ${rating}.`
-          : `Explorer data is insufficient (${explorer.total || 0} games); using Maia ${rating}.`;
+          ? `Explorer request failed (${explorer.error}); using ${marvin}.`
+          : `Explorer data is insufficient (${explorer.total || 0} games); using ${marvin}.`;
       render();
-      try { chosen = { uci: await MAIA.chooseMove(C.fen(state), rating, legal.map(move => move.uci)) }; }
+      try { chosen = { uci: await MARVIN.chooseMove(recentFens(), state.ep, rating, legal.map(move => move.uci)) }; }
       catch (error) {
         if (!livePractice.active || livePractice.session !== session) return;
-        const detail = error?.message || MAIA?.lastError || "Unknown local model error";
-        console.error("[Chess Repertoire Builder] Maia fallback failed:", error);
-        livePractice.message = `Explorer data is insufficient; Maia could not start: ${detail}`;
+        const detail = error?.message || MARVIN?.lastError || "Unknown local model error";
+        console.error("[Chess Repertoire Builder] Marvin fallback failed:", error);
+        livePractice.message = `Explorer data is insufficient; Marvin could not start: ${detail}`;
         livePractice.phase = "paused";
         render();
         return;
@@ -3368,9 +3374,9 @@
       : "";
     const panelTab = study.active || uiState.panelTab === "study" ? "study" : "build";
     const buildTab = panelTab === "build";
-    const maiaRating = Number(uiState.liveMaiaRating) || 1500;
-    const maiaRatingOptions = Array.from({ length: 21 }, (_, index) => 600 + index * 100)
-      .map(rating => `<option value="${rating}" ${rating === maiaRating ? "selected" : ""}>${rating}</option>`).join("");
+    const practiceRating = Number(uiState.liveMaiaRating) || 1500;
+    const practiceRatingOptions = Array.from({ length: 21 }, (_, index) => 600 + index * 100)
+      .map(rating => `<option value="${rating}" ${rating === practiceRating ? "selected" : ""}>${rating}</option>`).join("");
     const chapterContext = rep ? `<section class="crb-control-section crb-chapter-section"><div class="crb-title">Chapters</div><select class="crb-chapter-select" ${study.active || livePractice.active ? "disabled" : ""}><option value="">All chapters</option>${chapterOptions}</select>${chapterSource}${chapterNavigation ? `<div class="crb-inline-note">Moving board to ${esc(chapterNavigation.chapterName)}…</div>` : ""}${buildTab ? `<div class="crb-toolbar crb-chapter-actions"><button class="crb-create-chapter" ${!currentPositionStored ? `disabled title="Include this position in the repertoire first."` : ""}>Create chapter</button><button class="crb-rename-chapter" ${chapterActionDisabled}>Rename</button><button class="danger crb-delete-chapter" ${chapterActionDisabled}>Delete chapter label</button></div>` : ""}</section>` : "";
 
     // Rebuilding the panel must not lose a comment being typed or the scroll position.
@@ -3385,7 +3391,7 @@
       ${buildTab && !study.active && !livePractice.active ? `<div class="crb-toolbar crb-repertoire-actions">${rep ? `<button class="crb-rename">Rename</button>` : ""}<button class="crb-import">Import PGN</button>${rep ? `<button class="crb-export">Export PGN</button><button class="danger crb-delete-rep">Delete</button>` : ""}</div>` : ""}
       ${chapterContext}
       ${rep && !buildTab && !study.active && !livePractice.active ? `<section class="crb-control-section crb-study-section"><div class="crb-title">Study</div><div class="crb-toolbar"><button class="crb-study-toggle" ${!studySupported ? studyUnavailableTitle : ""}>${studyButtonText}</button><button class="crb-study-from-current" ${fromCurrentUnavailableTitle}>Study from current position</button></div><div class="crb-inline-note">Choose a chapter or all chapters, then start a lesson.</div></section>` : ""}
-      ${!buildTab && !study.active && !livePractice.active ? `<section class="crb-control-section crb-live-section"><div class="crb-title">Live Practice</div><button class="crb-start-live-practice crb-live-primary" ${!studySupported ? studyUnavailableTitle : ""}>Start live practice</button><div class="crb-live-color"><span>Your side</span><button data-live-color="white" class="${uiState.livePracticeColor !== "black" ? "selected" : ""}">White</button><button data-live-color="black" class="${uiState.livePracticeColor === "black" ? "selected" : ""}">Black</button></div><div class="crb-lichess-auth"><span>${lichessAuth.connected ? "Lichess connected" : lichessAuth.busy ? "Connecting to Lichess…" : "Lichess not connected"}</span><button class="crb-lichess-auth-button" ${lichessAuth.busy ? "disabled" : ""}>${lichessAuth.connected ? "Disconnect" : "Connect Lichess"}</button></div>${lichessAuth.error ? `<div class="crb-inline-note warning">${esc(lichessAuth.error)}</div>` : ""}<label class="crb-study-option"><input class="crb-restrict-repertoire" type="checkbox" ${uiState.livePracticeRestrictRepertoire && rep ? "checked" : ""} ${rep ? "" : "disabled"}><span>Restrict bot to repertoire moves</span></label>${!rep ? `<div class="crb-inline-note">Select a repertoire to enable repertoire-restricted replies.</div>` : ""}<label class="crb-maia-rating"><span>Rating</span><select class="crb-select">${maiaRatingOptions}</select></label><div class="crb-inline-note">Explorer uses the three nearest rating brackets. Sign in to Lichess to use explorer data; Maia is used only when data is unavailable or under 200 games.</div></section>` : ""}
+      ${!buildTab && !study.active && !livePractice.active ? `<section class="crb-control-section crb-live-section"><div class="crb-title">Live Practice</div><button class="crb-start-live-practice crb-live-primary" ${!studySupported ? studyUnavailableTitle : ""}>Start live practice</button><div class="crb-live-color"><span>Your side</span><button data-live-color="white" class="${uiState.livePracticeColor !== "black" ? "selected" : ""}">White</button><button data-live-color="black" class="${uiState.livePracticeColor === "black" ? "selected" : ""}">Black</button></div><div class="crb-lichess-auth"><span>${lichessAuth.connected ? "Lichess connected" : lichessAuth.busy ? "Connecting to Lichess…" : "Lichess not connected"}</span><button class="crb-lichess-auth-button" ${lichessAuth.busy ? "disabled" : ""}>${lichessAuth.connected ? "Disconnect" : "Connect Lichess"}</button></div>${lichessAuth.error ? `<div class="crb-inline-note warning">${esc(lichessAuth.error)}</div>` : ""}<label class="crb-study-option"><input class="crb-restrict-repertoire" type="checkbox" ${uiState.livePracticeRestrictRepertoire && rep ? "checked" : ""} ${rep ? "" : "disabled"}><span>Restrict bot to repertoire moves</span></label>${!rep ? `<div class="crb-inline-note">Select a repertoire to enable repertoire-restricted replies.</div>` : ""}<label class="crb-practice-rating"><span>Rating</span><select class="crb-select">${practiceRatingOptions}</select></label><div class="crb-inline-note">Explorer uses the three nearest rating brackets. Sign in to Lichess to use explorer data; the built-in Marvin model is used only when data is unavailable or under 200 games. Marvin plays between 1200 and 2500.</div></section>` : ""}
       ${rep && study.active ? `<div class="crb-toolbar crb-study-exit-row"><button class="crb-study-toggle">Exit study</button></div>` : ""}
       ${rep && livePractice.active ? `<div class="crb-toolbar crb-study-exit-row"><button class="crb-live-exit">Exit live practice</button></div>` : ""}
       <div class="crb-status">${lastTransition ? `Current move: <b>${esc(last.san)}</b> · ${state.turn === "w" ? "White" : "Black"} to move` : `${state.turn === "w" ? "White" : "Black"} to move`}${syncNotice ? `<div class="crb-sync-note">${esc(syncNotice)}</div>` : ""}</div>
@@ -3472,7 +3478,7 @@
     $(".crb-live-exit", root)?.addEventListener("click", exitLivePractice);
     $(".crb-live-retry", root)?.addEventListener("click", retryLiveAutoMove);
     $(".crb-restrict-repertoire", root)?.addEventListener("change", event => { uiState.livePracticeRestrictRepertoire = event.currentTarget.checked; saveUi(); render(); });
-    $(".crb-maia-rating .crb-select", root)?.addEventListener("change", event => {
+    $(".crb-practice-rating .crb-select", root)?.addEventListener("change", event => {
       uiState.liveMaiaRating = Math.max(600, Math.min(2600, Number(event.currentTarget.value) || 1500));
       saveUi();
       render();
@@ -4390,6 +4396,7 @@
   async function boot() {
     if (!(await waitForAllowedContext())) return;
     uiState = await load() || {};
+    // Still saved under its old name, from when Maia was the model, to keep people's choice.
     uiState.liveMaiaRating = Math.max(600, Math.min(2600, Number(uiState.liveMaiaRating || uiState.studyMaiaRating) || 1500));
     try {
       const response = await fetch(OPENING_CHAPTERS_URL);
@@ -4426,7 +4433,7 @@
     root.id = ROOT;
     if (uiState.collapsed) root.classList.add("collapsed");
     document.body.appendChild(root);
-    document.addEventListener("crb-maia-status", scheduleRender);
+    document.addEventListener("crb-marvin-status", scheduleRender);
     refreshLichessAuth();
     render();
     applyPanelPosition();

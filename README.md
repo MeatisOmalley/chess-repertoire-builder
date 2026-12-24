@@ -20,7 +20,7 @@ To update the extension, replace the files in that extracted folder, then click 
 - Import and export branching PGN files, including repetitions and custom starting positions (`SetUp`/`FEN`).
 - Create and organize manual or automatic opening chapters using the bundled opening catalog.
 - Study saved lines with spaced-review progress, contextual retries, comments, chapter scope, and accepted alternatives.
-- Use Live Practice against weighted Lichess opening-explorer replies, saved repertoire replies, or the bundled local Maia model.
+- Use Live Practice against weighted Lichess opening-explorer replies, saved repertoire replies, or the bundled local Marvin model.
 - Keep work on real-time games blocked; full board control is limited to supported analysis, study, explorer, and computer-board contexts.
 
 ## Site support
@@ -33,4 +33,4 @@ Repertoires, UI settings, and study progress stay in `chrome.storage.local`. PGN
 
 ## License notices
 
-This repository includes third-party opening data, Maia assets, and ONNX Runtime files. See the included license files for their terms.
+This repository includes third-party opening data, the Marvin model, and ONNX Runtime files. See the included license files for their terms.

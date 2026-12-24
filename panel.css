@@ -91,10 +91,8 @@
 #crb-panel .crb-chapter-section{background:#211f1c}
 #crb-panel .crb-chapter-actions{margin-bottom:0}
 #crb-panel .crb-study-section .crb-toolbar{margin-bottom:4px}
-#crb-panel .crb-maia-setting{margin:5px 0 9px;padding:8px 9px;border:1px solid #46513a;border-radius:6px;background:#1b2018}
-#crb-panel .crb-maia-setting .crb-study-option{margin-top:0;font-size:12px;color:#e0ddd6}
-#crb-panel .crb-maia-rating{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-top:7px;color:#aaa399;font-size:11px}
-#crb-panel .crb-maia-rating .crb-select{flex:0 0 92px;padding:5px 7px}
+#crb-panel .crb-practice-rating{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-top:7px;color:#aaa399;font-size:11px}
+#crb-panel .crb-practice-rating .crb-select{flex:0 0 92px;padding:5px 7px}
 #crb-panel .crb-live-candidates{margin:8px 0}
 #crb-panel .crb-line-card.played{box-shadow:inset 3px 0 0 #9dcc61}
 #crb-panel .crb-live-primary{display:block;width:100%;margin:2px 0 16px;padding:10px 12px;background:#55762f;border-color:#83aa4f;color:#fff;font-size:14px;font-weight:800}
@@ -121,5 +119,5 @@
 #crb-panel .crb-lichess-auth-button{padding:7px 10px;font-size:12px;font-weight:700}
 #crb-panel .crb-live-section .crb-study-option{margin-top:11px;padding:8px 9px;border:1px solid #46513a;border-radius:6px;background:#1b2018;color:#f0ede7;font-size:13px;font-weight:700}
 #crb-panel .crb-live-section .crb-study-option input{width:16px;height:16px}
-#crb-panel .crb-maia-rating{margin-top:11px;color:#f0ede7;font-size:14px;font-weight:700}
-#crb-panel .crb-maia-rating .crb-select{flex:0 0 118px;padding:8px 10px;font-size:14px;font-weight:700}
+#crb-panel .crb-practice-rating{margin-top:11px;color:#f0ede7;font-size:14px;font-weight:700}
+#crb-panel .crb-practice-rating .crb-select{flex:0 0 118px;padding:8px 10px;font-size:14px;font-weight:700}
